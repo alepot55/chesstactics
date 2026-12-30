@@ -1,4 +1,4 @@
-const indirizzoServer = `http://localhost:3000/server.php`;
+const indirizzoServer = 'server.php';
 const tempoCookie = 60 * 60 * 24 * 30;
 
 modNotte = false;
@@ -75,6 +75,12 @@ async function inviaDatiAlServer(dati, evento = null) {
     if (risposta.ok) {
         let datiRicevuti = await risposta.json();
         return datiRicevuti;
+    }
+
+    // Sessione scaduta: si torna alla pagina di accesso
+    if (risposta.status === 401) {
+        set('username', null);
+        window.location.href = 'profilo.html';
     }
 }
 

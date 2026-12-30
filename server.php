@@ -1,43 +1,63 @@
 <?php
 
-// Imposta l'intestazione Access-Control-Allow-Origin
-header('Access-Control-Allow-Origin: *');
-header("Access-Control-Allow-Methods: GET, POST");
-header("Access-Control-Allow-Headers: Content-Type");
+// Le pagine e server.php stanno sullo stesso indirizzo: nessuna intestazione CORS, il cookie di sessione basta
+$durata = 60 * 60 * 24 * 30;   //come i cookie della pagina
+session_start(['cookie_httponly' => true, 'cookie_samesite' => 'Lax', 'cookie_lifetime' => $durata, 'gc_maxlifetime' => $durata]);
 
 $problemi = array_map('str_getcsv', file('data/problemi/puzzles.csv'));
 shuffle($problemi);
 
-// Credenziali di ognuno: mettere le proprie credenziali e modificare solo quale si vuole usare
-$cred = array(
-    "ale" => array(
-        "host" => "localhost",
-        "dbname" => "dbChessTactics",
-        "dbuser" => "postgres",
-        "dbpass" => "alepot55",
-        "port" => 5432
-    ),
-    "filo" => array(
-        "host" => "localhost",
-        "dbname" => "dbChessTactics",
-        "dbuser" => "postgres",
-        "dbpass" => "filpostg",
-        "port" => 5432
-    ),
-    "marco" => array(
-        "host" => "localhost",
-        "dbname" => "dbChessTactics",
-        "dbuser" => "postgres",
-        "dbpass" => "fabrizio1973",
-        "port" => 5433
-    )
+// Credenziali del database: si leggono dall'ambiente (vedi README), mai scritte qui
+function ambiente($nome, $predefinito) {
+    $valore = getenv($nome);
+    return $valore === false ? $predefinito : $valore;
+}
+
+$parametri = array(
+    'host' => ambiente('DB_HOST', 'localhost'),
+    'port' => ambiente('DB_PORT', '5432'),
+    'dbname' => ambiente('DB_NAME', 'dbChessTactics'),
+    'user' => ambiente('DB_USER', 'postgres'),
+    'password' => ambiente('DB_PASSWORD', '')
 );
+$stringa = '';
+foreach ($parametri as $chiave => $valore) {
+    $stringa .= $chiave . "='" . addcslashes($valore, "'\\") . "' ";
+}
+$dbconn = pg_connect($stringa) or errore(500, 'Database non raggiungibile');
 
-// Scegliere le credenziali da usare
-$credenziali = $cred["ale"];
+// Risponde con un errore e si ferma
+function errore($codice, $messaggio) {
+    http_response_code($codice);
+    echo json_encode(array('messaggio' => $messaggio));
+    exit;
+}
 
-//connessione col database
-$dbconn = pg_connect("host={$credenziali['host']} dbname={$credenziali['dbname']} user={$credenziali['dbuser']} password={$credenziali['dbpass']} port={$credenziali['port']}") or die('Could not connect: ' . pg_last_error());
+// Esegue una query: i valori passano sempre a parte, mai dentro il testo SQL
+function interroga($query, $valori = array()) {
+    global $dbconn;
+    $result = pg_query_params($dbconn, $query, $valori);
+    if ($result === false) {
+        error_log(pg_last_error($dbconn));
+        errore(500, 'Errore del database');
+    }
+    return $result;
+}
+
+// L'utente che ha fatto l'accesso. Il nome mandato dalla pagina non fa fede
+function utenteCorrente() {
+    if (!isset($_SESSION['username'])) errore(401, 'Accesso richiesto');
+    return $_SESSION['username'];
+}
+
+// La partita, solo per chi la gioca
+function partitaDi($codice, $username) {
+    $partita = pg_fetch_assoc(interroga('SELECT * FROM partite WHERE codice = $1', array($codice)));
+    if (!$partita || ($partita['giocatore1'] !== $username && $partita['giocatore2'] !== $username)) {
+        errore(403, 'Partita non tua');
+    }
+    return $partita;
+}
 
 //------------------------------------------------------------------------------funzioni per gestione degli utenti
 
@@ -48,11 +68,9 @@ function passwordValida($password) {
 
 // Funzione per calcolare la password dato un username
 function password($username) {
-    global $dbconn;
-    $query = "SELECT pswd FROM utenti WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT pswd FROM utenti WHERE username = $1', array($username));
     $ret = pg_fetch_assoc($result);
-    $password = $ret["pswd"];
+    $password = $ret["pswd"] ?? null;
     if ($password === null) {
         return null;
     }
@@ -62,11 +80,9 @@ function password($username) {
 
 // Funzione per calcolare il punteggio dato un username
 function punteggio($username) {
-    global $dbconn;
-    $query = "SELECT punteggio FROM utenti WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT punteggio FROM utenti WHERE username = $1', array($username));
     $ret = pg_fetch_assoc($result);
-    $punteggio = $ret["punteggio"];
+    $punteggio = $ret["punteggio"] ?? null;
     if ($punteggio === null) {
         return null;
     }
@@ -85,7 +101,9 @@ function login($dati) {
 
     if ($passwordTrovata === null) {
         $dati['messaggio'] = "Utente non registrato";
-    } else if ($passwordTrovata === $password) {
+    } else if (password_verify($password, $passwordTrovata)) {
+        session_regenerate_id(true);
+        $_SESSION['username'] = $username;
         $dati['messaggio'] = "Login riuscito";
         $dati['punteggio'] = punteggio($username);
     } else {
@@ -97,7 +115,6 @@ function login($dati) {
 
 // funzione per registrare un nuovo utente
 function registrazione($dati) {
-    global $dbconn;
     $username = $dati['username'];
     $password = $dati['password'];
     $punteggio = 0;
@@ -106,12 +123,15 @@ function registrazione($dati) {
 
     $passwordTrovata = password($username);
 
-    if (!passwordValida($password)) {
+    if (!preg_match('/^\w{1,20}$/', $username)) {
+        $dati['messaggio'] = "Lo username può avere solo lettere, numeri e _, al massimo 20";
+    } else if (!passwordValida($password)) {
         $dati['messaggio'] = ("La password deve contenere almeno 8 caratteri e un numero");
     } else if ($passwordTrovata === null) {
-        $query = "INSERT INTO utenti VALUES ('{$username}', '{$password}', '{$punteggio}', '{$img}')";
-        $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+        $result = interroga('INSERT INTO utenti VALUES ($1, $2, $3, $4)', array($username, password_hash($password, PASSWORD_DEFAULT), $punteggio, $img));
 
+        session_regenerate_id(true);
+        $_SESSION['username'] = $username;
         $dati['messaggio'] = "Registrazione riuscita";
         $dati['punteggio'] = 0;
     } else {
@@ -125,6 +145,8 @@ function registrazione($dati) {
 function logout($dati) {
     $dati = array();
 
+    $_SESSION = array();
+    session_destroy();
     $dati['messaggio'] = "Logout riuscito";
 
     return $dati;
@@ -132,17 +154,17 @@ function logout($dati) {
 
 // funzione per eliminare l'account
 function elimina($dati) {
-    global $dbconn;
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $password = $dati['password'];
     $dati = array();
 
     $passwordTrovata = password($username);
 
-    if ($passwordTrovata === $password) {
-        $query = "DELETE FROM utenti WHERE username = '{$username}'";
-        $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    if ($passwordTrovata !== null && password_verify($password, $passwordTrovata)) {
+        $result = interroga('DELETE FROM utenti WHERE username = $1', array($username));
 
+        $_SESSION = array();
+        session_destroy();
         $dati['messaggio'] = "Account eliminato";
     } else {
         $dati['messaggio'] = "Password errata";
@@ -153,8 +175,7 @@ function elimina($dati) {
 
 // funzione per modificare username e password
 function modifica($dati) {
-    global $dbconn;
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $nuovoUsername = $dati['nuovoUsername'];
     $nuovaPassword = $dati['nuovaPassword'];
     $dati = array();
@@ -164,13 +185,14 @@ function modifica($dati) {
     // Modifica l'utente e la password
     if ($passwordTrovata !== null && $nuovoUsername !== $username) {
         $dati['messaggio'] = "Username già esistente";
+    } else if (!preg_match('/^\w{1,20}$/', $nuovoUsername)) {
+        $dati['messaggio'] = "Lo username può avere solo lettere, numeri e _, al massimo 20";
     } else if (!passwordValida($nuovaPassword)) {
         $dati['messaggio'] = "La password deve contenere almeno 8 caratteri e un numero";
     } else {
-        $query = "UPDATE utenti SET username = '{$nuovoUsername}', pswd = '{$nuovaPassword}' WHERE username = '{$username}';
-                    UPDATE partite SET giocatore1 = '{$nuovoUsername}' WHERE giocatore1 = '{$username}';
-                    UPDATE partite SET giocatore2 = '{$nuovoUsername}' WHERE giocatore2 = '{$username}'";
-        $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+        // le partite seguono il nuovo nome da sole (on update cascade)
+        $result = interroga('UPDATE utenti SET username = $1, pswd = $2 WHERE username = $3', array($nuovoUsername, password_hash($nuovaPassword, PASSWORD_DEFAULT), $username));
+        $_SESSION['username'] = $nuovoUsername;
 
         $dati['messaggio'] = "Modifica effettuata";
     }
@@ -180,14 +202,12 @@ function modifica($dati) {
 
 // funzione per ritornare il path dell'immagine profilo dell'utente
 function prendiImmagineProfilo($dati) {
-    global $dbconn;
     $username = $dati['username'];
     $dati = array();
 
-    $query = "SELECT * FROM utenti WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM utenti WHERE username = $1', array($username));
     $ret = pg_fetch_assoc($result);
-    $immagine = $ret["img"];
+    $immagine = $ret["img"] ?? null;
 
     if ($immagine !== null) {
         $dati['messaggio'] = "Immagine profilo trovata";
@@ -201,13 +221,12 @@ function prendiImmagineProfilo($dati) {
 
 // imposta immagine profilo utente
 function setImmagineProfilo($dati) {
-    global $dbconn;
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $immagine = $dati['immagine'];
+    if (!preg_match('/^\w{1,20}$/', $immagine)) errore(400, 'Immagine non valida');
     $dati = array();
 
-    $query = "UPDATE utenti SET img = '{$immagine}'  WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('UPDATE utenti SET img = $1  WHERE username = $2', array($immagine, $username));
 
     $dati['messaggio'] = "Immagine profilo caricata";
     $dati['ret'] = $immagine;
@@ -217,18 +236,15 @@ function setImmagineProfilo($dati) {
 
 // Funzione per aggiungere punti all'utente
 function aggiungiPunti($dati) {
-    global $dbconn;
-    $username = $dati['username'];
-    $punti = $dati['punti'];
+    $username = utenteCorrente();
+    $punti = intval($dati['punti']);
     $dati = array();
 
-    $query = "UPDATE utenti SET punteggio = punteggio + $punti WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('UPDATE utenti SET punteggio = punteggio + $2 WHERE username = $1', array($username, $punti));
 
-    $query = "SELECT punteggio FROM utenti WHERE username = '{$username}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT punteggio FROM utenti WHERE username = $1', array($username));
     $ret = pg_fetch_assoc($result);
-    $punteggio = $ret["punteggio"];
+    $punteggio = $ret["punteggio"] ?? null;
 
     $dati['messaggio'] = "Punti aggiunti";
     $dati['punteggio'] = $punteggio;
@@ -239,40 +255,35 @@ function aggiungiPunti($dati) {
 //------------------------------------------------------------------------------funzioni per gestione delle partite
 
 function creaPartita($dati) {
-    global $dbconn;
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $protezione = $dati['protezione'];
     $dati = array();
 
-    $query = "SELECT * FROM partite WHERE giocatore1 IS NOT NULL AND incorso = true AND protezione = '{$protezione}' ORDER BY codice DESC LIMIT 1";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM partite WHERE giocatore1 <> $2 AND giocatore2 IS NULL AND incorso = true AND protezione = $1 ORDER BY codice DESC LIMIT 1', array($protezione, $username));
     $ret = pg_fetch_assoc($result);
-    $codice = $ret["codice"];
+    $codice = $ret["codice"] ?? null;
 
     if ($codice !== null) {  //il risultato non è vuoto
 
-        $query = "UPDATE partite SET giocatore2 = '{$username}' WHERE codice = '{$codice}'";
-        $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+        $result = interroga('UPDATE partite SET giocatore2 = $1 WHERE codice = $2', array($username, $codice));
 
         $dati['codice'] = $codice;
         $dati['colore'] = 'b';
         $dati['iniziata'] = true;
-        $dati['avversario'] = $ret["giocatore1"];
+        $dati['avversario'] = $ret["giocatore1"] ?? null;
         return $dati;
     }
 
-    $query = "SELECT * FROM partite ORDER BY codice DESC";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM partite ORDER BY codice DESC');
     $ret = pg_fetch_assoc($result);
-    $codice = $ret["codice"];
+    $codice = $ret["codice"] ?? null;
     if ($codice === null) {
         $codice = 0;
     } else {
         $codice = $codice + 1;
     }
 
-    $query = "INSERT INTO partite VALUES ('{$codice}', '{$username}', NULL, NULL, '{$protezione}', true, NULL)";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('INSERT INTO partite VALUES ($1, $2, NULL, NULL, $3, true, NULL)', array($codice, $username, $protezione));
 
     $dati['codice'] = $codice;
     $dati['colore'] = 'w';
@@ -282,15 +293,13 @@ function creaPartita($dati) {
 }
 
 function aspettaGiocatori($dati) {
-    global $dbconn;
+    $username = utenteCorrente();
     $codice = intval($dati['codice']);
     $dati = array();
 
-    $query = "SELECT * FROM partite WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
-    $ret = pg_fetch_assoc($result);
-    $incorso = $ret["incorso"];
-    $g2 = $ret["giocatore2"];
+    $ret = partitaDi($codice, $username);
+    $incorso = $ret["incorso"] ?? null;
+    $g2 = $ret["giocatore2"] ?? null;
     if ($incorso === 'f') {
         $dati['annullata'] = true;
     } else if ($g2 !== null) {
@@ -305,41 +314,36 @@ function aspettaGiocatori($dati) {
 }
 
 function faiMossa($dati) {
-    global $dbconn;
+    $username = utenteCorrente();
     $codice = intval($dati['codice']);
     $mossa = $dati['mossa'];
     $dati = array();
+    partitaDi($codice, $username);
 
-    $query = "UPDATE partite SET ultimaMossa = '{$mossa}' WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('UPDATE partite SET ultimaMossa = $1 WHERE codice = $2', array($mossa, $codice));
 
-    $query = "SELECT * FROM mosse ORDER BY numero_mossa DESC LIMIT 1";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM mosse ORDER BY numero_mossa DESC LIMIT 1');
     $ret = pg_fetch_assoc($result);
-    $numero_mossa = $ret["numero_mossa"];
+    $numero_mossa = $ret["numero_mossa"] ?? null;
 
     $numero_mossa = $numero_mossa + 1;
 
-    $query = "INSERT INTO mosse VALUES ('{$codice}', '{$mossa}', '{$numero_mossa}')";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('INSERT INTO mosse VALUES ($1, $2, $3)', array($codice, $mossa, $numero_mossa));
 
     return $dati;
 }
 
 function aspettaMossa($dati) {
-    global $dbconn;
     $codice = intval($dati['codice']);
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $dati = array();
 
-    $query = "SELECT * FROM partite WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
-    $ret = pg_fetch_assoc($result);
-    $mossa = $ret["ultimamossa"];
+    $ret = partitaDi($codice, $username);
+    $mossa = $ret["ultimamossa"] ?? null;
 
     $dati['mossa'] = $mossa;
 
-    $incorso = $ret["incorso"];
+    $incorso = $ret["incorso"] ?? null;
     $numero = ($username === $ret['giocatore1']) ? '1' : '2';
     if ($incorso === 'f' && $ret["vittoria"] === $numero) {
         $dati['annullata'] = true;
@@ -351,16 +355,13 @@ function aspettaMossa($dati) {
 }
 
 function annullaPartita($dati) {
-    global $dbconn;
+    $username = utenteCorrente();
     $codice = intval($dati['codice']);
-    $query = "SELECT * FROM partite WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
-    $ret = pg_fetch_assoc($result);
-    $g2 = $ret["giocatore2"];
+    $ret = partitaDi($codice, $username);
+    $g2 = $ret["giocatore2"] ?? null;
     if ($g2 === null) {
         $dati = array();
-        $query = "DELETE FROM partite WHERE codice = '{$codice}'";
-        $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+        $result = interroga('DELETE FROM partite WHERE codice = $1', array($codice));
         return $dati;
     } else {
         $dati['vittoria'] = 2;
@@ -369,24 +370,20 @@ function annullaPartita($dati) {
 }
 
 function finePartita($dati) {
-    global $dbconn;
     $codice = intval($dati['codice']);
     $vittoria = intval($dati['vittoria']);
-    $username = $dati['username'];
+    $username = utenteCorrente();
     $dati = array();
 
     // Verifica se username è giocatore1 o giocatore2
-    $query = "SELECT * FROM partite WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
-    $ret = pg_fetch_assoc($result);
-    $g2 = $ret["giocatore2"];
+    $ret = partitaDi($codice, $username);
+    $g2 = $ret["giocatore2"] ?? null;
     if ($g2 === $username) {
         $vittoria = ($vittoria === 1) ? 2 : ($vittoria === 2 ? 1 : 0);
     }
 
     // incorso = false e vittoria = vittoria
-    $query = "UPDATE partite SET incorso = false, vittoria = '{$vittoria}' WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('UPDATE partite SET incorso = false, vittoria = $1 WHERE codice = $2', array($vittoria, $codice));
 
     $dati['vittoria'] = $vittoria;
     $dati['codice'] = $codice;
@@ -409,11 +406,9 @@ function problema($dati) {
 // -----------------------------------------------------------------------------funzioni per gestione delle classifiche
 
 function classifica($dati) {
-    global $dbconn;
     $dati = array();
 
-    $query = "SELECT * FROM utenti ORDER BY punteggio DESC";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT username, punteggio, img FROM utenti ORDER BY punteggio DESC');
     $classifica = array();
     while ($row = pg_fetch_assoc($result)) {
         $classifica[] = $row;
@@ -426,12 +421,10 @@ function classifica($dati) {
 
 // funzioni che restituisce le partite giocate da un utente
 function partiteGiocate($dati) {
-    global $dbconn;
-    $username = $dati['username'];
+    $username = $_SESSION['username'] ?? null;     //senza accesso la cronologia è vuota
     $dati = array();
 
-    $query = "SELECT * FROM partite WHERE giocatore1 = '{$username}' OR giocatore2 = '{$username}' ORDER BY codice DESC";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM partite WHERE giocatore1 = $1 OR giocatore2 = $2 ORDER BY codice DESC', array($username, $username));
     $partite = array();
     while ($row = pg_fetch_assoc($result)) {
         if ($username === $row['giocatore1']) {
@@ -455,23 +448,19 @@ function partiteGiocate($dati) {
 
 // funzione che data una partita restituisce le mosse fatte
 function mossePartita($dati) {
-    global $dbconn;
-    $username = $dati['username'];
-    $codice = $dati['codice'];
+    $username = utenteCorrente();
+    $codice = intval($dati['codice']);
     $dati = array();
 
     // prendi le mosse della partita
-    $query = "SELECT * FROM mosse WHERE codice = '{$codice}' ORDER BY numero_mossa";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
+    $result = interroga('SELECT * FROM mosse WHERE codice = $1 ORDER BY numero_mossa', array($codice));
     $mosse = array();
     while ($row = pg_fetch_assoc($result)) {
         $mosse[] = $row;
     }
 
     // prendi l'orientamento della scacchiera per username
-    $query = "SELECT * FROM partite WHERE codice = '{$codice}'";
-    $result = pg_query($dbconn, $query) or die("Query failed: " . pg_last_error());
-    $ret = pg_fetch_assoc($result);
+    $ret = partitaDi($codice, $username);
     $orientamento = ($username === $ret['giocatore1']) ? 'w' : 'b';
 
     $dati['orientamento'] = $orientamento;
@@ -482,7 +471,16 @@ function mossePartita($dati) {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
-    $azione = $_POST['operazione'];
+    // Solo queste funzioni si possono chiamare dalla pagina
+    $operazioni = array(
+        'login', 'registrazione', 'logout', 'elimina', 'modifica',
+        'prendiImmagineProfilo', 'setImmagineProfilo', 'aggiungiPunti',
+        'creaPartita', 'aspettaGiocatori', 'faiMossa', 'aspettaMossa', 'annullaPartita', 'finePartita',
+        'problema', 'classifica', 'partiteGiocate', 'mossePartita'
+    );
+    $azione = $_POST['operazione'] ?? '';
+    if (!in_array($azione, $operazioni, true)) errore(400, 'Operazione non valida');
+    header('Content-Type: application/json');
     $dati = $azione($_POST);
     echo json_encode($dati);
 }
